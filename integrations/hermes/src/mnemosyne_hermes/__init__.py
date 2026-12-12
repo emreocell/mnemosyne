@@ -1797,6 +1797,17 @@ class ToolConfigValidationError(ValueError):
     """
 
 
+def _forget_builtin_mirror(beam, source: str, content: str) -> None:
+    """Forget the mirror rows of a built-in memory entry that Hermes removed or replaced."""
+    rows = beam.conn.execute(
+        "SELECT id FROM working_memory WHERE source = ? AND content = ? "
+        "AND (session_id = ? OR scope = 'global')",
+        (source, content, beam.session_id),
+    ).fetchall()
+    for row in rows:
+        beam.forget_working(row[0])
+
+
 class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     """Mnemosyne native memory — local SQLite with vector + FTS5 hybrid search."""
 
@@ -5896,8 +5907,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         except Exception as e:
             logger.debug("Mnemosyne session-end sleep failed: %s", e)
 
-    def on_memory_write(self, action: str, target: str, content: str) -> None:
-        if action not in ("add", "replace"):
+    def on_memory_write(
+        self,
+        action: str,
+        target: str,
+        content: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if action not in ("add", "replace", "remove"):
+            return
+        # Hermes passes the text a replace or remove dropped as previous_content.
+        previous = str((metadata or {}).get("previous_content") or "")
+        if action == "remove" and not previous:
             return
         try:
             from mnemosyne.core.filters import write_policy_operation
@@ -5908,10 +5929,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             ), self._beam_session_scope("") as beam:
                 if beam is None:
                     return
+                source = f"builtin_memory_{target}"
+                if previous:
+                    _forget_builtin_mirror(beam, source, previous)
+                if action == "remove":
+                    return
                 scope = "global" if target == "user" else "session"
                 beam.remember(
                     content=content,
-                    source=f"builtin_memory_{target}",
+                    source=source,
                     importance=0.7 if target == "user" else 0.5,
                     scope=scope,
                     _write_policy=self._current_operation_write_policy(),

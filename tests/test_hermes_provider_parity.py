@@ -644,6 +644,62 @@ def test_session_switch_callback_can_replace_configured_gateway_scope(
         provider._beam.conn.close()
 
 
+
+def _builtin_mirror_rows(provider, target):
+    return sorted(
+        row[0]
+        for row in provider._beam.conn.execute(
+            "SELECT content FROM working_memory WHERE source = ?",
+            (f"builtin_memory_{target}",),
+        )
+    )
+
+
+@pytest.mark.parametrize("target", ["memory", "user"])
+def test_builtin_memory_remove_and_replace_drop_the_old_mirror(
+    tmp_path, monkeypatch, provider_modules, target
+):
+    """A built-in remove or replace drops the mirror of the entry Hermes deleted."""
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+
+    for name, module in provider_modules.items():
+        provider = module.MnemosyneMemoryProvider()
+        provider.initialize(
+            f"mirror-{name}-{target}",
+            hermes_home=str(tmp_path / name / target),
+            profile_isolation=False,
+            agent_context="primary",
+        )
+        assert provider._beam is not None
+
+        provider.on_memory_write("add", target, "prefers tea over coffee")
+        provider.on_memory_write("add", target, "lives in Lisbon")
+        assert _builtin_mirror_rows(provider, target) == [
+            "lives in Lisbon",
+            "prefers tea over coffee",
+        ]
+
+        provider.on_memory_write(
+            "remove",
+            target,
+            "",
+            metadata={"previous_content": "prefers tea over coffee"},
+        )
+        assert _builtin_mirror_rows(provider, target) == ["lives in Lisbon"]
+
+        provider.on_memory_write(
+            "replace",
+            target,
+            "lives in Porto",
+            metadata={"previous_content": "lives in Lisbon"},
+        )
+        assert _builtin_mirror_rows(provider, target) == ["lives in Porto"]
+
+        provider.on_memory_write("remove", target, "lives in Porto")
+        assert _builtin_mirror_rows(provider, target) == ["lives in Porto"]
+        provider._beam.conn.close()
+
 def test_provider_tool_sets_match(provider_modules):
     tool_sets = {name: set(_tool_schemas(module)) for name, module in provider_modules.items()}
 
